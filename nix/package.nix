@@ -3,7 +3,7 @@
 , rustToolchain
 , rustPlatform
 , dioxus-cli
-, wasm-bindgen-cli
+, wasm-bindgen-cli_0_2_126
 , binaryen
 , pkg-config
 , openssl
@@ -23,7 +23,7 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs = [
     rustToolchain
     dioxus-cli
-    wasm-bindgen-cli
+    wasm-bindgen-cli_0_2_126
     binaryen
     pkg-config
     rustPlatform.cargoSetupHook

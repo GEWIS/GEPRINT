@@ -28,10 +28,7 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        overlays = [
-          (import rust-overlay)
-          (import ./nix/wasm-bindgen.nix)
-        ];
+        overlays = [ (import rust-overlay) ];
         pkgs = import nixpkgs { inherit system overlays; };
         rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
           targets = [ "wasm32-unknown-unknown" ];
@@ -47,7 +44,7 @@
             rustToolchain
             pkgs.dioxus-cli
             pkgs.cups # provides lp / lpstat for local testing
-            pkgs.wasm-bindgen-cli
+            pkgs.wasm-bindgen-cli_0_2_126
             pkgs.binaryen
             pkgs.pkg-config
             pkgs.openssl
