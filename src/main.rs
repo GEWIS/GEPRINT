@@ -1,4 +1,9 @@
 use dioxus::prelude::*;
+use dioxus_fullstack::payloads::FileStream;
+use dioxus::html::FileData;
+
+const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILE_MB: usize = MAX_FILE_BYTES / (1024 * 1024);
 
 fn main() {
     dioxus::launch(App);
@@ -9,7 +14,7 @@ fn App() -> Element {
     let mut printers = use_resource(list_printers);
     let mut selected = use_signal(String::new);
     let mut filename = use_signal(String::new);
-    let mut file_bytes = use_signal(Vec::<u8>::new);
+    let mut file = use_signal(|| None::<FileData>);
     let mut status = use_signal(String::new);
     let mut copies = use_signal(|| 1u32);
     let mut sides = use_signal(|| "one-sided".to_string());
@@ -84,39 +89,50 @@ fn App() -> Element {
                         r#type: "file",
                         accept: "application/pdf,image/png,image/jpeg,image/gif,image/bmp,image/tiff,image/webp,text/plain,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.tif,.tiff,.webp,.txt",
                         onchange: move |e: FormEvent| async move {
-                            if let Some(f) = e.files().into_iter().next() {
-                                if let Ok(bytes) = f.read_bytes().await {
-                                    filename.set(f.name());
-                                    file_bytes.set(bytes.to_vec());
-                                    // Build a preview object-URL in the browser from the picked
-                                    // file, so we never ship the bytes back down just to show them.
-                                    let mime = f.content_type().unwrap_or_default();
-                                    let kind = if mime.starts_with("image/") {
-                                        "image"
-                                    } else if mime == "application/pdf" {
-                                        "pdf"
-                                    } else {
-                                        ""
-                                    };
-                                    if !kind.is_empty() {
-                                        if let Ok(url) = document::eval(
-                                            "const el = document.getElementById('file-input');\
-                                             const f = el && el.files && el.files[0];\
-                                             if (!f) return '';\
-                                             if (window.__gp_url) URL.revokeObjectURL(window.__gp_url);\
-                                             window.__gp_url = URL.createObjectURL(f);\
-                                             return window.__gp_url;",
-                                        )
-                                        .await
-                                        {
-                                            preview_url.set(url.as_str().unwrap_or("").to_string());
-                                            preview_kind.set(kind.to_string());
-                                        }
-                                    } else {
-                                        preview_url.set(String::new());
-                                        preview_kind.set(String::new());
-                                    }
-                                }
+                            let Some(f) = e.files().into_iter().next() else {
+                                return;
+                            };
+                            if f.size() > MAX_FILE_BYTES as u64 {
+                                status
+                                    .set(
+                                        format!(
+                                            "✗ {} is {:.1} MB — the limit is {MAX_FILE_MB} MB.",
+                                            f.name(),
+                                            f.size() as f64 / (1024.0 * 1024.0),
+                                        ),
+                                    );
+                                return;
+                            }
+                            status.set(String::new());
+                            filename.set(f.name());
+                            // Build a preview object-URL in the browser from the picked
+                            // file, so we never ship the bytes back down just to show them.
+                            let mime = f.content_type().unwrap_or_default();
+                            file.set(Some(f));
+                            let kind = if mime.starts_with("image/") {
+                                "image"
+                            } else if mime == "application/pdf" {
+                                "pdf"
+                            } else {
+                                ""
+                            };
+                            if kind.is_empty() {
+                                preview_url.set(String::new());
+                                preview_kind.set(String::new());
+                                return;
+                            }
+                            if let Ok(url) = document::eval(
+                                "const el = document.getElementById('file-input');\
+                                 const f = el && el.files && el.files[0];\
+                                 if (!f) return '';\
+                                 if (window.__gp_url) URL.revokeObjectURL(window.__gp_url);\
+                                 window.__gp_url = URL.createObjectURL(f);\
+                                 return window.__gp_url;",
+                            )
+                            .await
+                            {
+                                preview_url.set(url.as_str().unwrap_or("").to_string());
+                                preview_kind.set(kind.to_string());
                             }
                         },
                     }
@@ -128,7 +144,7 @@ fn App() -> Element {
                             title: "Remove file",
                             onclick: move |_| {
                                 filename.set(String::new());
-                                file_bytes.set(Vec::new());
+                                file.set(None);
                                 preview_url.set(String::new());
                                 preview_kind.set(String::new());
                                 // Reset the native input (so re-selecting the same file fires
@@ -186,17 +202,19 @@ fn App() -> Element {
 
             button {
                 class: "primary",
-                disabled: selected.read().is_empty() || file_bytes.read().is_empty(),
+                disabled: selected.read().is_empty() || file.read().is_none(),
                 onclick: move |_| async move {
+                    let Some(data) = file.read().clone() else {
+                        return;
+                    };
                     status.set("Printing…".into());
-                    let (printer, name, n, s, bytes) = (
+                    let (printer, name, n, s) = (
                         selected.read().clone(),
                         filename.read().clone(),
                         copies(),
                         sides.read().clone(),
-                        file_bytes.read().clone(),
                     );
-                    let res = print_file(printer, name, n, s, bytes).await;
+                    let res = print_file(printer, name, n, s, FileStream::from(data)).await;
                     match res {
                         Ok(job) => status.set(format!("✓ Submitted: {job}")),
                         Err(e) => status.set(format!("✗ {e}")),
@@ -218,24 +236,27 @@ async fn list_printers() -> ServerFnResult<Vec<String>> {
     server::printer_names().await.map_err(ServerFnError::new)
 }
 
-/// Print `bytes` (original name `filename`) on `printer` with the given options.
+/// Print an uploaded file on `printer` with the given options.
 /// `sides` is one of `one-sided`, `two-sided-long-edge`, `two-sided-short-edge`.
+/// The file is streamed as the raw request body; everything else travels in the query string.
 /// Returns the CUPS job id.
-#[server]
+#[post("/api/print_file?printer&filename&copies&sides")]
 async fn print_file(
     printer: String,
     filename: String,
     copies: u32,
     sides: String,
-    bytes: Vec<u8>,
+    upload: FileStream,
 ) -> ServerFnResult<String> {
-    server::print(printer, filename, copies, sides, bytes)
+    server::print(printer, filename, copies, sides, upload)
         .await
         .map_err(ServerFnError::new)
 }
 
 #[cfg(feature = "server")]
 mod server {
+    use super::FileStream;
+    use futures::StreamExt;
     use tokio::process::Command;
 
     /// Reject anything that isn't a plausible CUPS queue name so it can never be
@@ -313,24 +334,41 @@ mod server {
             .collect())
     }
 
+    async fn collect_upload(mut upload: FileStream) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = upload.next().await {
+            let chunk = chunk.map_err(|e| format!("upload failed: {e}"))?;
+            if bytes.len() + chunk.len() > crate::MAX_FILE_BYTES {
+                return Err(format!(
+                    "file too large; the limit is {} MB",
+                    crate::MAX_FILE_MB
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     pub async fn print(
         printer: String,
         filename: String,
         copies: u32,
         sides: String,
-        bytes: Vec<u8>,
+        upload: FileStream,
     ) -> Result<String, String> {
         if !valid_printer(&printer) {
             return Err("invalid printer name".into());
         }
+        if !valid_sides(&sides) {
+            return Err("invalid sides option".into());
+        }
+
+        let bytes = collect_upload(upload).await?;
         if bytes.is_empty() {
             return Err("empty file".into());
         }
         // Content-based allowlist — the security boundary against binaries.
         allowed_kind(&bytes)?;
-        if !valid_sides(&sides) {
-            return Err("invalid sides option".into());
-        }
         let copies = copies.clamp(1, 999);
 
         let title = if filename.is_empty() { "geprint" } else { &filename };

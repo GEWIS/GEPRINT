@@ -48,6 +48,7 @@
             pkgs.dioxus-cli
             pkgs.cups # provides lp / lpstat for local testing
             pkgs.wasm-bindgen-cli
+            pkgs.binaryen
             pkgs.pkg-config
             pkgs.openssl
           ];
