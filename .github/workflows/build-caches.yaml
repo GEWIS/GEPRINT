@@ -1,9 +1,15 @@
-name: Build and push to Cachix
+name: Build and push to cache.gewis.nl
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   build:
@@ -11,11 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
-      - uses: DeterminateSystems/magic-nix-cache-action@v14
-      - uses: cachix/cachix-action@v17
+      - uses: Mic92/niks3-action@v1
+        id: niks3
         with:
-          name: gewis
-          skipPush: true
-      - run: nix build .#default --print-out-paths | cachix push gewis
-        env:
-          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          server-url: https://cache.gewis.nl
+      - run: >-
+          "${{ steps.niks3.outputs.binary-dir }}/niks3" push
+          --server-url https://cache.gewis.nl
+          --auth-token-script "${{ steps.niks3.outputs.auth-token-script }}"
+          $(nix build .#default --print-out-paths)
