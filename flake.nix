@@ -8,10 +8,10 @@
   };
 
   # Consumers of this flake automatically pull prebuilt artifacts from the
-  # GEWIS Cachix cache.
+  # GEWIS Nix cache.
   nixConfig = {
-    extra-substituters = [ "https://gewis.cachix.org" ];
-    extra-trusted-public-keys = [ "gewis.cachix.org-1:bOcor+MaaLuUJN0Yj/IHCXsOQWm/RxSokm6BHGcbF5k=" ];
+    extra-substituters = [ "https://cache.gewis.nl" ];
+    extra-trusted-public-keys = [ "cache.gewis.nl-1:7zPY7BpOb4j83aKA9graRo2cdP4gVNS/egj7sEU6j9k=" ];
   };
 
   outputs =
