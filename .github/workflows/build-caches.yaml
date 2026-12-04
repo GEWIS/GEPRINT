@@ -24,6 +24,5 @@ jobs:
       - run: >-
           "${{ steps.niks3.outputs.binary-dir }}/niks3" push
           --server-url https://cache.gewis.nl
-          --retry-timeout 2m
           --auth-token-script "${{ steps.niks3.outputs.auth-token-script }}"
           $(nix build .#default --print-out-paths)
