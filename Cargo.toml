@@ -9,11 +9,12 @@ dioxus = { version = "0.7", features = ["fullstack"] }
 # Server-only deps (not compiled for wasm).
 tokio = { version = "1", features = ["full"], optional = true }
 futures = { version = "0.3", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
 default = ["web"]
 web = ["dioxus/web"]
-server = ["dioxus/server", "dep:tokio", "dep:futures"]
+server = ["dioxus/server", "dep:tokio", "dep:futures", "dep:serde"]
 
 [profile.release]
 opt-level = "z"
