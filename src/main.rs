@@ -9,6 +9,14 @@ fn main() {
     dioxus::launch(App);
 }
 
+/// The message a server function failed with, without the framework's wrapping.
+fn error_text(e: &ServerFnError) -> String {
+    match e {
+        ServerFnError::ServerError { message, .. } => message.clone(),
+        e => e.to_string(),
+    }
+}
+
 #[component]
 fn App() -> Element {
     let mut printers = use_resource(list_printers);
@@ -217,7 +225,7 @@ fn App() -> Element {
                     let res = print_file(printer, name, n, s, FileStream::from(data)).await;
                     match res {
                         Ok(job) => status.set(format!("✓ Submitted: {job}")),
-                        Err(e) => status.set(format!("✗ {e}")),
+                        Err(e) => status.set(format!("✗ {}", error_text(&e))),
                     }
                 },
                 "Print"
