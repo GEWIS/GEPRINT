@@ -25,7 +25,11 @@ fn App() -> Element {
     let mut file = use_signal(|| None::<FileData>);
     let mut status = use_signal(String::new);
     let mut copies = use_signal(|| 1u32);
-    let mut sides = use_signal(|| "one-sided".to_string());
+    let mut collate = use_signal(|| true);
+    let mut sides = use_signal(|| "two-sided-long-edge".to_string());
+    let mut pages = use_signal(String::new);
+    let mut number_up = use_signal(|| 1u32);
+    let mut orientation = use_signal(|| "auto".to_string());
     let mut preview_url = use_signal(String::new);
     let mut preview_kind = use_signal(String::new); // "image" | "pdf" | ""
     let mut theme = use_signal(|| "dark".to_string());
@@ -184,14 +188,67 @@ fn App() -> Element {
             }
 
             section {
+                label { r#for: "collate", "Collate" }
+                input {
+                    id: "collate",
+                    r#type: "checkbox",
+                    title: "Print each copy as a complete set (1, 2, 3, 1, 2, 3) instead of page by page (1, 1, 2, 2, 3, 3)",
+                    checked: collate(),
+                    onchange: move |e| collate.set(e.checked()),
+                }
+            }
+
+            section {
                 label { "Sides" }
                 select {
                     class: "sides",
                     value: "{sides}",
                     onchange: move |e| sides.set(e.value()),
-                    option { value: "one-sided", "Single-sided" }
-                    option { value: "two-sided-long-edge", "Double-sided — flip on long edge" }
-                    option { value: "two-sided-short-edge", "Double-sided — flip on short edge" }
+                    option { value: "one-sided", selected: sides() == "one-sided", "Single-sided" }
+                    option {
+                        value: "two-sided-long-edge",
+                        selected: sides() == "two-sided-long-edge",
+                        "Double-sided — flip on long edge"
+                    }
+                    option {
+                        value: "two-sided-short-edge",
+                        selected: sides() == "two-sided-short-edge",
+                        "Double-sided — flip on short edge"
+                    }
+                }
+            }
+
+            section {
+                label { r#for: "pages", "Pages" }
+                input {
+                    id: "pages",
+                    class: "pages",
+                    r#type: "text",
+                    placeholder: "All, or e.g. 1-3, 5",
+                    value: "{pages}",
+                    oninput: move |e| pages.set(e.value()),
+                }
+            }
+
+            section {
+                label { "Pages per sheet" }
+                select {
+                    value: "{number_up}",
+                    onchange: move |e| number_up.set(e.value().parse().unwrap_or(1)),
+                    for n in [1u32, 2, 4] {
+                        option { value: "{n}", selected: number_up() == n, "{n}" }
+                    }
+                }
+            }
+
+            section {
+                label { "Orientation" }
+                select {
+                    value: "{orientation}",
+                    onchange: move |e| orientation.set(e.value()),
+                    option { value: "auto", selected: orientation() == "auto", "Automatic" }
+                    option { value: "portrait", selected: orientation() == "portrait", "Portrait" }
+                    option { value: "landscape", selected: orientation() == "landscape", "Landscape" }
                 }
             }
 
@@ -216,13 +273,18 @@ fn App() -> Element {
                         return;
                     };
                     status.set("Printing…".into());
-                    let (printer, name, n, s) = (
-                        selected.read().clone(),
-                        filename.read().clone(),
-                        copies(),
-                        sides.read().clone(),
-                    );
-                    let res = print_file(printer, name, n, s, FileStream::from(data)).await;
+                    let res = print_file(
+                            selected.read().clone(),
+                            filename.read().clone(),
+                            copies(),
+                            collate(),
+                            sides.read().clone(),
+                            pages.read().clone(),
+                            number_up(),
+                            orientation.read().clone(),
+                            FileStream::from(data),
+                        )
+                        .await;
                     match res {
                         Ok(job) => status.set(format!("✓ Submitted: {job}")),
                         Err(e) => status.set(format!("✗ {}", error_text(&e))),
@@ -244,44 +306,168 @@ async fn list_printers() -> ServerFnResult<Vec<String>> {
     server::printer_names().await.map_err(ServerFnError::new)
 }
 
-/// Print an uploaded file on `printer` with the given options.
-/// `sides` is one of `one-sided`, `two-sided-long-edge`, `two-sided-short-edge`.
-/// The file is streamed as the raw request body; everything else travels in the query string.
-/// Returns the CUPS job id.
-#[post("/api/print_file?printer&filename&copies&sides")]
+/// Print an uploaded file on `printer` with the given options (see
+/// `server::JobOptions`). The file is streamed as the raw request body;
+/// everything else travels in the query string. Returns the CUPS job id.
+#[post("/api/print_file?printer&filename&copies&collate&sides&pages&number_up&orientation")]
+#[allow(clippy::too_many_arguments)]
 async fn print_file(
     printer: String,
     filename: String,
     copies: u32,
+    collate: bool,
     sides: String,
+    pages: String,
+    number_up: u32,
+    orientation: String,
     upload: FileStream,
 ) -> ServerFnResult<String> {
-    server::print(printer, filename, copies, sides, upload)
+    let options = server::JobOptions::new(copies, collate, &sides, &pages, number_up, &orientation)
+        .map_err(ServerFnError::new)?;
+    server::check_printer(&printer).map_err(ServerFnError::new)?;
+    let bytes = server::collect_body(upload).await.map_err(ServerFnError::new)?;
+    server::allowed_kind(&bytes).map_err(ServerFnError::new)?;
+    server::submit(&printer, &filename, &options, &bytes)
         .await
         .map_err(ServerFnError::new)
 }
 
 #[cfg(feature = "server")]
 mod server {
-    use super::FileStream;
-    use futures::StreamExt;
+    use futures::{Stream, StreamExt};
     use tokio::process::Command;
 
     /// Reject anything that isn't a plausible CUPS queue name so it can never be
     /// smuggled into the `lp -d` argument as flags/paths.
-    fn valid_printer(name: &str) -> bool {
-        !name.is_empty()
+    pub fn check_printer(name: &str) -> Result<(), String> {
+        let valid = !name.is_empty()
             && name.len() <= 127
             && name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid {
+            return Err("invalid printer name".into());
+        }
+        Ok(())
+    }
+
+    /// How `lp` should print a job. Built only through [`JobOptions::new`],
+    /// which validates every value before it gets near the `lp` command line.
+    pub struct JobOptions {
+        copies: u32,
+        /// Complete sets (1, 2, 3, 1, 2, 3) rather than page by page.
+        collate: bool,
+        sides: &'static str,
+        /// Normalised page ranges (`1-3,5`); empty prints everything.
+        pages: String,
+        number_up: u32,
+        /// IPP `orientation-requested` value; `None` lets the printer decide.
+        orientation: Option<&'static str>,
+    }
+
+    impl JobOptions {
+        pub fn new(
+            copies: u32,
+            collate: bool,
+            sides: &str,
+            pages: &str,
+            number_up: u32,
+            orientation: &str,
+        ) -> Result<Self, String> {
+            if !(1..=999).contains(&copies) {
+                return Err("copies must be between 1 and 999".into());
+            }
+            let sides = match sides {
+                "one-sided" => "one-sided",
+                "two-sided-long-edge" => "two-sided-long-edge",
+                "two-sided-short-edge" => "two-sided-short-edge",
+                _ => {
+                    return Err(
+                        "sides must be one-sided, two-sided-long-edge or two-sided-short-edge".into(),
+                    )
+                }
+            };
+            if !matches!(number_up, 1 | 2 | 4) {
+                return Err("pages per sheet must be 1, 2 or 4".into());
+            }
+            let orientation = match orientation {
+                "auto" => None,
+                "portrait" => Some("3"),
+                "landscape" => Some("4"),
+                _ => return Err("orientation must be auto, portrait or landscape".into()),
+            };
+            Ok(Self {
+                copies,
+                collate,
+                sides,
+                pages: parse_pages(pages)?,
+                number_up,
+                orientation,
+            })
+        }
+    }
+
+    /// Page selection: empty for all pages, else comma-separated `N` or `N-M`
+    /// with 1 ≤ N ≤ M ≤ 99999, at most 32 of them. Returns it normalised
+    /// (no whitespace, no leading zeros) for `-o page-ranges=`.
+    fn parse_pages(pages: &str) -> Result<String, String> {
+        if pages.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let invalid = || {
+            "invalid pages: use page numbers and ranges like 1-3,5 \
+             (pages 1–99999, at most 32 ranges)"
+                .to_string()
+        };
+        let number = |n: &str| {
+            let n = n.trim();
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| n.parse::<u32>().ok())
+                .flatten()
+                .filter(|n| (1..=99999).contains(n))
+        };
+        let mut ranges = Vec::new();
+        for range in pages.split(',') {
+            if ranges.len() == 32 {
+                return Err(invalid());
+            }
+            let normalised = match range.split_once('-') {
+                Some((start, end)) => match (number(start), number(end)) {
+                    (Some(start), Some(end)) if start <= end => format!("{start}-{end}"),
+                    _ => return Err(invalid()),
+                },
+                None => number(range).ok_or_else(invalid)?.to_string(),
+            };
+            ranges.push(normalised);
+        }
+        Ok(ranges.join(","))
+    }
+
+    pub async fn printer_names() -> Result<Vec<String>, String> {
+        let out = Command::new("lpstat")
+            .arg("-e")
+            .output()
+            .await
+            .map_err(|e| format!("failed to run lpstat: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "lpstat exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
     }
 
     /// Sniff the file's real type from its leading bytes and reject anything we
     /// don't want to hand to the printer (executables, archives, office blobs, …).
     /// This is the security boundary: the browser-sent MIME is untrusted, so we
     /// decide purely from content. Returns a human label on success.
-    fn allowed_kind(bytes: &[u8]) -> Result<&'static str, String> {
+    pub fn allowed_kind(bytes: &[u8]) -> Result<&'static str, String> {
         let b = bytes;
         let starts = |sig: &[u8]| b.len() >= sig.len() && &b[..sig.len()] == sig;
 
@@ -317,69 +503,40 @@ mod server {
         Err("Unsupported file type. Allowed: PDF, images (PNG, JPEG, GIF, BMP, TIFF, WEBP) and plain text.".into())
     }
 
-    /// Sides values `lp` accepts; keeps an untrusted string out of `-o sides=`.
-    fn valid_sides(s: &str) -> bool {
-        matches!(s, "one-sided" | "two-sided-long-edge" | "two-sided-short-edge")
-    }
-
-    pub async fn printer_names() -> Result<Vec<String>, String> {
-        let out = Command::new("lpstat")
-            .arg("-e")
-            .output()
-            .await
-            .map_err(|e| format!("failed to run lpstat: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "lpstat exited {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect())
-    }
-
-    async fn collect_upload(mut upload: FileStream) -> Result<Vec<u8>, String> {
+    /// Read a request body of at most 32 MiB; the limit is enforced while
+    /// reading. The caller checks the content.
+    pub async fn collect_body<S, B, E>(mut body: S) -> Result<Vec<u8>, String>
+    where
+        S: Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Display,
+    {
         let mut bytes = Vec::new();
-        while let Some(chunk) = upload.next().await {
+        while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|e| format!("upload failed: {e}"))?;
+            let chunk = chunk.as_ref();
             if bytes.len() + chunk.len() > crate::MAX_FILE_BYTES {
                 return Err(format!(
                     "file too large; the limit is {} MB",
                     crate::MAX_FILE_MB
                 ));
             }
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(chunk);
+        }
+        if bytes.is_empty() {
+            return Err("empty file".into());
         }
         Ok(bytes)
     }
 
-    pub async fn print(
-        printer: String,
-        filename: String,
-        copies: u32,
-        sides: String,
-        upload: FileStream,
+    /// Hand `bytes` to `lp`. The printer name must have passed [`check_printer`].
+    pub async fn submit(
+        printer: &str,
+        filename: &str,
+        options: &JobOptions,
+        bytes: &[u8],
     ) -> Result<String, String> {
-        if !valid_printer(&printer) {
-            return Err("invalid printer name".into());
-        }
-        if !valid_sides(&sides) {
-            return Err("invalid sides option".into());
-        }
-
-        let bytes = collect_upload(upload).await?;
-        if bytes.is_empty() {
-            return Err("empty file".into());
-        }
-        // Content-based allowlist — the security boundary against binaries.
-        allowed_kind(&bytes)?;
-        let copies = copies.clamp(1, 999);
-
-        let title = if filename.is_empty() { "geprint" } else { &filename };
+        let title = if filename.is_empty() { "geprint" } else { filename };
 
         // Pipe the bytes straight into `lp` via stdin: no temp file to race on
         // deletion, no filename-extension format sniffing. `lp` with no file
@@ -387,22 +544,34 @@ mod server {
         // Duplex is expressed two ways because drivers disagree: `sides=` is the
         // IPP name, while many PPD-based drivers only honour `Duplex=`. Sending
         // both means whichever the queue understands wins; the other is ignored.
-        let duplex = match sides.as_str() {
+        let duplex = match options.sides {
             "two-sided-long-edge" => "DuplexNoTumble",
             "two-sided-short-edge" => "DuplexTumble",
             _ => "None",
         };
-        let mut child = Command::new("lp")
-            .arg("-d")
-            .arg(&printer)
+        let mut lp = Command::new("lp");
+        lp.arg("-d")
+            .arg(printer)
             .arg("-t")
             .arg(title)
             .arg("-n")
-            .arg(copies.to_string())
+            .arg(options.copies.to_string())
             .arg("-o")
-            .arg(format!("sides={sides}"))
+            .arg(format!("collate={}", options.collate))
             .arg("-o")
-            .arg(format!("Duplex={duplex}"))
+            .arg(format!("sides={}", options.sides))
+            .arg("-o")
+            .arg(format!("Duplex={duplex}"));
+        if !options.pages.is_empty() {
+            lp.arg("-o").arg(format!("page-ranges={}", options.pages));
+        }
+        if options.number_up != 1 {
+            lp.arg("-o").arg(format!("number-up={}", options.number_up));
+        }
+        if let Some(orientation) = options.orientation {
+            lp.arg("-o").arg(format!("orientation-requested={orientation}"));
+        }
+        let mut child = lp
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -413,7 +582,7 @@ mod server {
             use tokio::io::AsyncWriteExt;
             let mut stdin = child.stdin.take().ok_or("failed to open lp stdin")?;
             stdin
-                .write_all(&bytes)
+                .write_all(bytes)
                 .await
                 .map_err(|e| format!("failed to write to lp: {e}"))?;
             stdin.shutdown().await.ok();
@@ -473,9 +642,9 @@ label { min-width: 4rem; font-weight: 600; }
   justify-content: center; padding: 0; border-radius: .4rem; line-height: 1; font-size: 1rem;
   color: var(--muted); background: transparent; border: 1px solid var(--border); }
 .clear:hover { color: #fff; background: var(--accent); border-color: var(--accent); }
-select, .num { padding: .5rem .6rem; border-radius: .5rem; border: 1px solid var(--border);
+select, .num, .pages { padding: .5rem .6rem; border-radius: .5rem; border: 1px solid var(--border);
   background: var(--field); color: var(--fg); }
-select { flex: 1; min-width: 12rem; }
+select, .pages { flex: 1; min-width: 12rem; }
 .num { width: 5rem; }
 button { padding: .55rem 1rem; border-radius: .5rem; border: 0; cursor: pointer; font-weight: 600; }
 button:disabled { opacity: .45; cursor: not-allowed; }
