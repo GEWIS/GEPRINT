@@ -1,6 +1,6 @@
+use dioxus::html::FileData;
 use dioxus::prelude::*;
 use dioxus_fullstack::payloads::FileStream;
-use dioxus::html::FileData;
 
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_MB: usize = MAX_FILE_BYTES / (1024 * 1024);
@@ -302,8 +302,17 @@ fn App() -> Element {
 
 /// List all CUPS printer names (`lpstat -e`).
 #[server]
+#[get("/api/printers")]
 async fn list_printers() -> ServerFnResult<Vec<String>> {
     server::printer_names().await.map_err(ServerFnError::new)
+}
+
+/// The CUPS default destination, if one is set. Server-to-server callers use
+/// it to pick a printer without hardcoding one.
+#[server]
+#[get("/api/printers/default")]
+async fn default_printer() -> ServerFnResult<Option<String>> {
+    server::default_printer().await.map_err(ServerFnError::new)
 }
 
 /// Print an uploaded file on `printer` with the given options (see
@@ -325,7 +334,9 @@ async fn print_file(
     let options = server::JobOptions::new(copies, collate, &sides, &pages, number_up, &orientation)
         .map_err(ServerFnError::new)?;
     server::check_printer(&printer).map_err(ServerFnError::new)?;
-    let bytes = server::collect_body(upload).await.map_err(ServerFnError::new)?;
+    let bytes = server::collect_body(upload)
+        .await
+        .map_err(ServerFnError::new)?;
     server::allowed_kind(&bytes).map_err(ServerFnError::new)?;
     server::submit(&printer, &filename, &options, &bytes)
         .await
@@ -383,7 +394,8 @@ mod server {
                 "two-sided-short-edge" => "two-sided-short-edge",
                 _ => {
                     return Err(
-                        "sides must be one-sided, two-sided-long-edge or two-sided-short-edge".into(),
+                        "sides must be one-sided, two-sided-long-edge or two-sided-short-edge"
+                            .into(),
                     )
                 }
             };
@@ -441,6 +453,28 @@ mod server {
             ranges.push(normalised);
         }
         Ok(ranges.join(","))
+    }
+
+    /// The CUPS default destination (`lpstat -d`), if one is set.
+    pub async fn default_printer() -> Result<Option<String>, String> {
+        let out = Command::new("lpstat")
+            .arg("-d")
+            .output()
+            .await
+            .map_err(|e| format!("failed to run lpstat: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "lpstat exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        // "system default destination: Office", or "no system default destination".
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.split_once("system default destination:"))
+            .map(|(_, name)| name.trim().to_string())
+            .filter(|name| !name.is_empty()))
     }
 
     pub async fn printer_names() -> Result<Vec<String>, String> {
@@ -536,7 +570,11 @@ mod server {
         options: &JobOptions,
         bytes: &[u8],
     ) -> Result<String, String> {
-        let title = if filename.is_empty() { "geprint" } else { filename };
+        let title = if filename.is_empty() {
+            "geprint"
+        } else {
+            filename
+        };
 
         // Pipe the bytes straight into `lp` via stdin: no temp file to race on
         // deletion, no filename-extension format sniffing. `lp` with no file
@@ -569,7 +607,8 @@ mod server {
             lp.arg("-o").arg(format!("number-up={}", options.number_up));
         }
         if let Some(orientation) = options.orientation {
-            lp.arg("-o").arg(format!("orientation-requested={orientation}"));
+            lp.arg("-o")
+                .arg(format!("orientation-requested={orientation}"));
         }
         let mut child = lp
             .stdin(std::process::Stdio::piped())
