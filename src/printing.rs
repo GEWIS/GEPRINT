@@ -111,7 +111,7 @@ fn parse_pages(pages: &str) -> Result<String, String> {
 
 pub async fn printer_names() -> Result<Vec<String>, String> {
     let out = Command::new("lpstat")
-        .arg("-e")
+        .arg("-a")
         .output()
         .await
         .map_err(|e| format!("failed to run lpstat: {e}"))?;
@@ -124,8 +124,8 @@ pub async fn printer_names() -> Result<Vec<String>, String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.starts_with(char::is_whitespace))
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
         .collect())
 }
 
